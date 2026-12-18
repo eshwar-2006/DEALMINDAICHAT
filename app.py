@@ -1,51 +1,20 @@
-"""DealMind AI Streamlit application."""
+"""Public, session-only DealMind demonstration. No provider or database access."""
 
+from datetime import date
 from typing import Any
-import sqlite3
 
 import pandas as pd
 import streamlit as st
-from hindsight_client import Hindsight
 
-from src.ai_agent import (
-    AgentError,
-    AgentResponseError,
-    get_agent_response,
-    sanitize_ai_recommendations,
-    verified_customer_evidence_text,
-)
-from src.config import get_settings, validate_hindsight_settings
 from src.customer import SAMPLE_CUSTOMERS
-from src.insights import (
-    analyze_deal_risks,
-    build_follow_up_drafts,
-    build_meeting_brief,
-)
-from src.memory import (
-    MemoryConfigurationError,
-    MemoryServiceError,
-    create_hindsight_client,
-    get_bank_id,
-    filter_verified_customer_memories,
-    recall_customer_memories,
-    reflect_on_customer,
-    retain_customer_memory,
-)
-from src.storage import (
-    count_ai_suggestions,
-    count_interactions,
-    list_ai_suggestions,
-    list_interactions,
-    record_ai_suggestion,
-    record_interaction,
-    update_memory_status,
-)
 
 st.set_page_config(
-    page_title="DealMind AI",
+    page_title="DealMind AI · Public Demo",
     page_icon=":material/insights:",
     layout="wide",
 )
+
+PUBLIC_DEMO_MODE = True
 
 PAGES = {
     "Executive dashboard": ":material/dashboard:",
@@ -58,205 +27,106 @@ PAGES = {
     "Settings": ":material/settings:",
 }
 
-settings = get_settings()
+DEMO_PRIORITY = (
+    "Reducing implementation time is the customer's top priority."
+)
 
 
-@st.cache_resource(show_spinner=False)
-def hindsight_client() -> Hindsight:
-    """Create one reusable client only when a user requests a memory operation."""
-    return create_hindsight_client()
-
-
-def memory_client_and_bank() -> tuple[Hindsight, str]:
-    return hindsight_client(), get_bank_id()
-
-
-def try_sync_interaction(
-    interaction: dict[str, Any], customer: dict[str, Any]
-) -> tuple[bool, str]:
-    if interaction.get("source_type") != "user_confirmed":
-        return (
-            False,
-            "This item is not user-confirmed customer evidence and cannot be sent "
-            "to Hindsight.",
-        )
-    if not interaction.get("created") and interaction["memory_status"] == "synced":
-        return True, "This interaction was already synced to Hindsight."
-
+def _due_follow_up(customer: dict[str, Any]) -> bool:
+    follow_up_date = customer.get("suggested_follow_up_date")
+    if not follow_up_date:
+        return False
     try:
-        client, bank_id = memory_client_and_bank()
-        retain_customer_memory(
-            client,
-            bank_id,
-            customer,
-            interaction["interaction_type"],
-            interaction["content"],
-            provenance=interaction["source_type"],
-        )
-    except MemoryConfigurationError as exc:
-        update_memory_status(interaction["id"], "pending", str(exc))
-        return False, str(exc)
-    except MemoryServiceError as exc:
-        update_memory_status(interaction["id"], "failed", str(exc))
-        return False, str(exc)
-
-    update_memory_status(interaction["id"], "synced")
-    return True, "Interaction saved to Hindsight."
+        return date.fromisoformat(follow_up_date) <= date.today()
+    except ValueError:
+        return False
 
 
-def interaction_activity(customer_id: str | None = None, limit: int = 20) -> pd.DataFrame:
-    rows = list_interactions(customer_id=customer_id, limit=limit)
-    activity_labels = {
-        "commitment": "Commitment (owner unspecified)",
-        "customer_commitment": "Customer commitment",
-    }
-    source_labels = {
-        "user_confirmed": "User-confirmed customer evidence",
-        "verified_crm": "Verified CRM record",
-        "unverified": "Unverified · excluded from AI memory",
-        "legacy_unverified": "Legacy unverified · excluded from AI memory",
-        "ai_generated": "AI-generated recommendation · not customer evidence",
-    }
-    return pd.DataFrame(
-        [
-            {
-                "Customer ID": row["customer_id"],
-                "Activity": activity_labels.get(
-                    row["interaction_type"],
-                    row["interaction_type"].replace("_", " ").title(),
-                ),
-                "Recorded": row["created_at"].replace("T", " ").replace("+00:00", " UTC"),
-                "Evidence source": source_labels.get(
-                    row["source_type"], "Unknown source · excluded from AI memory"
-                ),
-                "Memory status": (
-                    "Legacy · excluded"
-                    if row["source_type"] != "user_confirmed"
-                    else row["memory_status"].title()
-                ),
-                "Details": row["content"],
-            }
-            for row in rows
-        ]
+def _customer_risk_signals(customer: dict[str, Any]) -> list[str]:
+    risks = []
+    if customer.get("objections"):
+        risks.append("Open customer objection")
+    if not customer.get("decision_maker_involved", False):
+        risks.append("Decision-maker not yet involved")
+    days_without_decision = customer.get("days_without_decision")
+    if isinstance(days_without_decision, int) and days_without_decision >= 14:
+        risks.append("Decision is delayed")
+    if _due_follow_up(customer):
+        risks.append("Follow-up reminder is due")
+    return risks
+
+
+def _session_memories() -> dict[str, dict[str, str]]:
+    return st.session_state.setdefault("public_demo_memories", {})
+
+
+def _memory_for(customer: dict[str, Any]) -> dict[str, str] | None:
+    return _session_memories().get(str(customer["customer_id"]))
+
+
+def _fictional_notice() -> None:
+    st.caption(
+        "PUBLIC DEMO · Fictional sample records only · No shared customer data"
     )
-
-
-def render_customer_profile(customer: dict[str, Any]) -> None:
-    left, right = st.columns(2)
-    with left:
-        with st.container(border=True):
-            st.subheader("Company profile")
-            st.write(
-                {
-                    "Company": customer["company"],
-                    "Contact": customer["contact_name"],
-                    "Role": customer["role"],
-                    "Industry": customer["industry"],
-                    "Deal stage": customer["stage"],
-                    "Deal value": customer["deal_value"],
-                }
-            )
-    with right:
-        with st.container(border=True):
-            st.subheader("Customer priorities")
-            st.markdown("**Requirements**")
-            for item in customer.get("requirements", []):
-                st.markdown(f"- {item}")
-            st.markdown("**Preferences**")
-            for item in customer.get("preferences", []):
-                st.markdown(f"- {item}")
-
-    with st.container(border=True):
-        st.subheader("Objections, competitors, and commitments")
-        objection_col, competitor_col, commitment_col = st.columns(3)
-        with objection_col:
-            st.markdown("**Open objections**")
-            for item in customer.get("objections", []):
-                st.markdown(f"- {item}")
-            if not customer.get("objections"):
-                st.caption("No open objections recorded.")
-        with competitor_col:
-            st.markdown("**Competitor references**")
-            for item in customer.get("competitor_references", []):
-                st.markdown(f"- {item}")
-            if not customer.get("competitor_references"):
-                st.caption("No competitor reference recorded.")
-        with commitment_col:
-            for label, key, empty_message in (
-                (
-                    "Customer commitments",
-                    "customer_commitments",
-                    "No customer commitment recorded.",
-                ),
-                (
-                    "Sales-team commitments",
-                    "sales_team_commitments",
-                    "No sales-team commitment recorded.",
-                ),
-                (
-                    "Legacy commitments (owner unspecified)",
-                    "commitments",
-                    "No owner-unspecified legacy commitment recorded.",
-                ),
-            ):
-                commitments = customer.get(key, [])
-                if key == "commitments" and not commitments:
-                    continue
-                st.markdown(f"**{label}**")
-                if commitments:
-                    for item in commitments:
-                        st.markdown(f"- {item}")
-                else:
-                    st.caption(empty_message)
 
 
 def render_dashboard(customers: dict[str, dict[str, Any]]) -> None:
     st.title("Sales overview", icon=PAGES["Executive dashboard"])
+    _fictional_notice()
     st.caption(
-        "A live view of the demo pipeline. Seed customer records are fictional."
+        "Explore a read-only sample sales pipeline. Public demo interactions stay "
+        "in your current browser session."
     )
 
-    risks_by_customer = {
-        name: analyze_deal_risks(customer)
-        for name, customer in customers.items()
-    }
+    customer_records = list(customers.values())
     active_customers = [
         customer
-        for customer in customers.values()
+        for customer in customer_records
         if customer.get("deal_status") == "Active"
     ]
+    risks_by_customer = {
+        customer["contact_name"]: _customer_risk_signals(customer)
+        for customer in customer_records
+    }
     at_risk = [
         name for name, risks in risks_by_customer.items() if risks
     ]
     due_followups = [
-        customer
-        for customer in customers.values()
-        if any(
-            risk["title"] == "Follow-up reminder is due"
-            for risk in analyze_deal_risks(customer)
-        )
+        customer for customer in customer_records if _due_follow_up(customer)
     ]
     pipeline_value = sum(
         int(customer.get("deal_value_amount", 0))
         for customer in active_customers
     )
 
-    first_metrics = st.columns(2)
-    first_metrics[0].metric("Total customers", len(customers), border=True)
-    first_metrics[1].metric("Active deals", len(active_customers), border=True)
-    second_metrics = st.columns(2)
-    second_metrics[0].metric("Deals at risk", len(at_risk), border=True)
-    second_metrics[1].metric("Follow-ups due", len(due_followups), border=True)
+    with st.grid(4, min_column_width=160, gap="small"):
+        st.metric("Total customers", len(customers), border=True)
+        st.metric("Active deals", len(active_customers), border=True)
+        st.metric("Deals at risk", len(at_risk), border=True)
+        st.metric("Follow-ups due", len(due_followups), border=True)
     st.caption(
-        "Follow-up dates are application-generated reminders, not confirmed meetings."
+        "Sample follow-up dates and risks are illustrative, not confirmed meetings."
     )
+    with st.container(border=True):
+        st.subheader("Start here: try the memory demo")
+        st.write(
+            "Choose Alex Morgan, open Persistent memory, simulate a fictional "
+            "priority confirmation, then recall it in a later interaction."
+        )
+        st.info(
+            "The memory exercise is simulated in this visitor session. It does not "
+            "call Hindsight or save customer data."
+        )
 
     chart_col, summary_col = st.columns([1.5, 1])
     with chart_col:
         with st.container(border=True):
             st.subheader("Deal pipeline")
             stage_rows = pd.DataFrame(
-                [{"stage": customer["stage"], "deals": 1} for customer in active_customers],
+                [
+                    {"stage": customer["stage"], "deals": 1}
+                    for customer in active_customers
+                ],
                 columns=["stage", "deals"],
             )
             if not stage_rows.empty:
@@ -276,643 +146,292 @@ def render_dashboard(customers: dict[str, dict[str, Any]]) -> None:
                         }
                     ],
                 },
-                alt="Active deal counts by sales stage",
+                alt="Fictional active deal counts by sales stage",
                 height=280,
             )
-            st.caption(f"Total active pipeline value: ${pipeline_value:,.0f}")
+            st.caption(f"Fictional sample pipeline value: ${pipeline_value:,.0f}")
 
     with summary_col:
         with st.container(border=True):
             st.subheader("Attention needed")
-            if not at_risk:
-                st.success("No open risk signals in the current demo records.")
             for name in at_risk:
-                st.markdown(f"**{name}**")
-                st.caption(risks_by_customer[name][0]["title"])
+                st.markdown(f"**{name} · fictional sample**")
+                st.caption(risks_by_customer[name][0])
+            if not at_risk:
+                st.success("No sample risk signals are currently shown.")
             st.subheader("Next follow-ups")
             if not due_followups:
-                st.caption("No follow-ups are currently due.")
+                st.caption("No sample follow-ups are currently due.")
             for customer in due_followups:
                 st.write(
                     f"{customer['contact_name']} · {customer['company']} "
-                    f"· reminder due {customer['suggested_follow_up_date']}"
+                    f"· sample reminder {customer['suggested_follow_up_date']}"
                 )
-
-    st.caption(
-        "Risk flags are deterministic signals from the saved CRM fields, not AI conclusions."
-    )
 
 
 def render_customer_intelligence(customer: dict[str, Any]) -> None:
     st.title("Customer intelligence", icon=PAGES["Customer intelligence"])
-    st.caption(
-        "Review CRM facts and record new customer interactions for persistent memory."
-    )
-    render_customer_profile(customer)
+    _fictional_notice()
+    st.info("This is a read-only fictional sample profile.")
 
-    st.subheader("Interaction history")
-    st.markdown("**Seed history**")
+    profile_col, priorities_col = st.columns(2)
+    with profile_col:
+        with st.container(border=True):
+            st.subheader("Company profile")
+            st.write(
+                {
+                    "Company": customer["company"],
+                    "Contact": customer["contact_name"],
+                    "Role": customer["role"],
+                    "Industry": customer["industry"],
+                    "Deal stage": customer["stage"],
+                    "Deal value": customer["deal_value"],
+                }
+            )
+    with priorities_col:
+        with st.container(border=True):
+            st.subheader("Customer priorities")
+            for label, field in (
+                ("Requirements", "requirements"),
+                ("Preferences", "preferences"),
+            ):
+                st.markdown(f"**{label}**")
+                for item in customer.get(field, []):
+                    st.markdown(f"- {item}")
+
+    with st.container(border=True):
+        st.subheader("Objections, competitors, and commitments")
+        for label, field in (
+            ("Open objections", "objections"),
+            ("Competitor references", "competitor_references"),
+            ("Customer commitments", "customer_commitments"),
+            ("Sales-team commitments", "sales_team_commitments"),
+        ):
+            st.markdown(f"**{label}**")
+            values = customer.get(field, [])
+            if values:
+                for item in values:
+                    st.markdown(f"- {item}")
+            else:
+                st.caption("None in this fictional seed profile.")
+
+    st.subheader("Sample interaction history")
     for item in customer.get("history", []):
         st.markdown(f"- {item}")
+    st.caption("Public demo mode does not provide customer editing or creation.")
 
-    activity = interaction_activity(customer["customer_id"], limit=30)
-    if not activity.empty:
-        st.dataframe(
-            activity[
-                ["Activity", "Recorded", "Evidence source", "Memory status", "Details"]
-            ],
-            hide_index=True,
-            alt=f"Recorded DealMind interactions for {customer['contact_name']}",
-        )
-    else:
-        st.caption("No interactions have been recorded in this local app yet.")
 
-    st.subheader("Record a customer interaction")
-    with st.form("record_customer_interaction", clear_on_submit=True):
-        interaction_type = st.selectbox(
-            "Interaction type",
-            [
-                "meeting_summary",
-                "requirement",
-                "preference",
-                "pricing_objection",
-                "competitor_reference",
-                "customer_commitment",
-                "priority_change",
-                "follow_up",
-            ],
-            format_func=lambda value: value.replace("_", " ").title(),
-        )
-        content = st.text_area(
-            "Interaction notes",
-            placeholder=(
-                "Record only information you are authorized to store, such as a "
-                "new priority, objection, customer commitment, or meeting summary."
-            ),
-            max_chars=5000,
-        )
-        confirmed = st.checkbox(
-            "I confirm these notes are based on recorded customer information, "
-            "not an AI-generated suggestion.",
-            help="Unconfirmed notes are not saved or sent to Hindsight.",
-        )
-        submitted = st.form_submit_button(
-            "Save interaction", type="primary", icon=":material/save:"
-        )
+def render_memory_demo(customer: dict[str, Any]) -> None:
+    st.title("Persistent memory", icon=PAGES["Persistent memory"])
+    _fictional_notice()
+    st.warning(
+        "SIMULATED MEMORY DEMO — this is not a Hindsight API response and nothing "
+        "is retained by Hindsight."
+    )
+    st.write(
+        "The exercise uses only session state belonging to this visitor. It resets "
+        "when the session ends and never reads or writes SQLite."
+    )
 
-    if submitted:
-        if not content.strip():
-            st.warning("Add interaction notes before saving.")
-        elif not confirmed:
-            st.warning(
-                "Confirm that these notes are customer evidence before saving. "
-                "Unconfirmed information is not stored or sent to Hindsight."
+    customer_id = str(customer["customer_id"])
+    memories = _session_memories()
+    memory = memories.get(customer_id)
+    with st.container(border=True):
+        st.subheader(f"Learning exercise: {customer['contact_name']}")
+        if not memory:
+            st.info(
+                "Before the simulated interaction, this visitor's demo memory has "
+                "no recorded priority."
             )
+            if st.button(
+                "Simulate fictional customer confirmation",
+                key=f"public_demo_learn_{customer_id}",
+                type="primary",
+                icon=":material/psychology:",
+            ):
+                memories[customer_id] = {
+                    "text": DEMO_PRIORITY,
+                    "label": "Fictional customer confirmation · simulated",
+                }
+                st.session_state.pop("public_demo_recall", None)
+                st.rerun()
         else:
-            interaction = record_interaction(
-                customer["customer_id"],
-                interaction_type,
-                content,
-                source_type="user_confirmed",
+            st.badge("SIMULATED · SESSION-ONLY", icon=":material/science:")
+            st.write(
+                f"Fictional interaction: {customer['contact_name']} confirms "
+                f"that {DEMO_PRIORITY[0].lower()}{DEMO_PRIORITY[1:]}"
             )
-            synced, message = try_sync_interaction(interaction, customer)
-            if synced:
-                st.success(message)
-            else:
-                st.error(
-                    f"{message} The interaction remains in local storage and can be "
-                    "retried from Persistent memory."
-                )
+            if st.button(
+                "Recall priority in a later interaction",
+                key=f"public_demo_recall_button_{customer_id}",
+                icon=":material/search:",
+            ):
+                st.session_state["public_demo_recall"] = {
+                    "customer_id": customer_id,
+                    "text": memory["text"],
+                }
+            if st.button(
+                "Reset this session's simulated memory",
+                key=f"public_demo_reset_{customer_id}",
+                icon=":material/delete:",
+            ):
+                memories.pop(customer_id, None)
+                st.session_state.pop("public_demo_recall", None)
+                st.rerun()
+
+    recalled = st.session_state.get("public_demo_recall")
+    if recalled and recalled.get("customer_id") == customer_id:
+        with st.container(border=True):
+            st.success("SIMULATED RECALL · NOT HINDSIGHT")
+            st.badge(
+                "SIMULATED RECALL · NOT HINDSIGHT",
+                icon=":material/science:",
+            )
+            st.write(f"Demo memory: {recalled['text']}")
+            st.caption(
+                "This result was read from this visitor's in-memory demo session; "
+                "it is not evidence of provider storage or retrieval."
+            )
 
 
 def render_ai_assistant(customer: dict[str, Any]) -> None:
     st.title("AI sales assistant", icon=PAGES["AI sales assistant"])
-    st.caption(
-        "Answers use verified CRM data and strictly scoped, provenance-checked "
-        "Hindsight memories before asking the configured Groq model."
-    )
+    _fictional_notice()
     st.info(
-        "Recorded CRM and memory facts are evidence. The assistant's sales actions "
-        "are suggestions, not customer statements."
+        "This public demo uses a fixed local response template. Groq is not called."
     )
 
-    chats = st.session_state.setdefault("chat_messages_by_customer", {})
-    customer_id = customer["customer_id"]
-    if customer_id not in chats:
-        messages = []
-        for suggestion in reversed(list_ai_suggestions(customer_id, limit=20)):
-            messages.extend(
-                [
-                    {"role": "user", "content": suggestion["question"]},
-                    {
-                        "role": "assistant",
-                        "content": suggestion["recommendation"],
-                    },
-                ]
+    customer_id = str(customer["customer_id"])
+    histories = st.session_state.setdefault("public_demo_chat_by_customer", {})
+    messages = histories.setdefault(customer_id, [])
+    suggestions = None
+    if not messages:
+        suggestions = st.pills(
+            "Try a sample question",
+            [
+                "What is the customer's top priority?",
+                "How should I prepare for the next meeting?",
+            ],
+            key=f"public_demo_prompts_{customer_id}",
+            label_visibility="collapsed",
+        )
+    prompt = st.chat_input(
+        "Ask about this fictional sample deal",
+        key=f"public_demo_chat_input_{customer_id}",
+    )
+    prompt = prompt or suggestions
+    if prompt:
+        memory = _memory_for(customer)
+        if memory:
+            response = (
+                "Simulated response: In this fictional example, the session-only "
+                f"demo memory says {memory['text']} Prepare a short implementation "
+                "plan that addresses that priority."
             )
-        chats[customer_id] = messages
-    messages = chats[customer_id]
+        else:
+            response = (
+                "Simulated response: this visitor has not recorded a demo memory "
+                "yet. Open Persistent memory to try the guided exercise."
+            )
+        messages.extend(
+            [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": response},
+            ]
+        )
+
     for message in messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
             if message["role"] == "assistant":
-                st.caption(
-                    "AI-generated recommendation · not customer evidence"
-                )
-
-    prompt = st.chat_input(
-        f"Ask about {customer['contact_name']}'s deal, risks, or next step"
-    )
-    if not messages:
-        suggestion = st.pills(
-                "Try asking",
-                [
-                    "What should I address next?",
-                    "Summarize the customer's open concerns",
-                    "How should I prepare for the next meeting?",
-                ],
-                key=f"assistant_suggestions_{customer['customer_id']}",
-                label_visibility="collapsed",
-            )
-        prompt = prompt or suggestion
-    if not prompt:
-        return
-
-    messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
-
-    status = st.status("Preparing a memory-grounded response", expanded=True)
-    try:
-        client, bank_id = memory_client_and_bank()
-        status.write("Retrieving memories for this customer only.")
-        memories = recall_customer_memories(
-            client, bank_id, customer, prompt
-        )
-        status.write(f"Retrieved {len(memories)} verified customer evidence items.")
-        status.write(f"Requesting a recommendation from {settings.groq_model}.")
-        answer = get_agent_response(prompt, customer, memories)
-        status.update(label="Response ready", state="complete")
-    except (MemoryConfigurationError, MemoryServiceError, AgentError) as exc:
-        status.update(label="Could not prepare a response", state="error")
-        st.error(str(exc))
-        messages.append(
-            {
-                "role": "assistant",
-                "content": f"Response unavailable: {exc}",
-            }
-        )
-        return
-
-    with st.chat_message("assistant"):
-        st.markdown(answer)
-        st.caption(
-            "Recorded evidence is copied from verified CRM/Hindsight sources; "
-            "recommendations are AI-generated."
-        )
-    messages.append({"role": "assistant", "content": answer})
-
-    try:
-        record_ai_suggestion(customer_id, prompt, answer)
-    except (OSError, RuntimeError, sqlite3.Error) as exc:
-        st.warning(
-            "The recommendation is available, but it could not be saved to local "
-            f"conversation history: {exc}"
-        )
-    else:
-        st.caption(
-            "Saved locally as an AI-generated recommendation; not sent to Hindsight."
-        )
-
-
-def render_memory(customer: dict[str, Any]) -> None:
-    st.title("Persistent memory", icon=PAGES["Persistent memory"])
-    st.caption(
-        "Hindsight is the long-term memory layer. DealMind records sync status locally "
-        "and retrieves only evidence with verified provenance and strict customer tags."
-    )
-    current_settings = get_settings()
-    try:
-        _, _, bank_id = validate_hindsight_settings(current_settings)
-        configured = True
-    except ValueError:
-        bank_id = current_settings.hindsight_bank_id
-        configured = False
-
-    status_col, activity_col = st.columns(2)
-    with status_col:
-        with st.container(border=True):
-            st.subheader("Customer memory status")
-            st.write(f"**Customer:** {customer['contact_name']} · {customer['company']}")
-            st.write(f"**Memory bank:** `{bank_id}`")
-            st.write(
-                f"**Hindsight connection:** "
-                f"{'Configured · not yet checked' if configured else 'Not configured'}"
-            )
-            st.write(
-                f"**User-confirmed interactions:** "
-                f"{count_interactions(customer['customer_id'], source_type='user_confirmed')}"
-            )
-            st.write(
-                f"**Local AI recommendations:** "
-                f"{count_ai_suggestions(customer['customer_id'])}"
-            )
-            st.caption(
-                "Legacy AI exchanges remain local and are excluded from factual "
-                "memory retrieval."
-            )
-            st.caption(
-                "A successful read-only check confirms API access; configuration alone "
-                "does not prove connectivity."
-            )
-            if st.button(
-                "Check Hindsight connection",
-                key="memory_connection_check",
-                icon=":material/sync:",
-            ):
-                try:
-                    client, active_bank_id = memory_client_and_bank()
-                    recall_customer_memories(
-                        client,
-                        active_bank_id,
-                        customer,
-                        "connection check",
-                    )
-                    st.session_state["hindsight_probe"] = {
-                        "customer_id": customer["customer_id"],
-                        "ok": True,
-                        "message": "Connected. Customer-scoped memory retrieval succeeded.",
-                    }
-                except (MemoryConfigurationError, MemoryServiceError) as exc:
-                    st.session_state["hindsight_probe"] = {
-                        "customer_id": customer["customer_id"],
-                        "ok": False,
-                        "message": str(exc),
-                    }
-
-            probe = st.session_state.get("hindsight_probe")
-            if probe and probe["customer_id"] == customer["customer_id"]:
-                if probe["ok"]:
-                    st.success(probe["message"])
-                else:
-                    st.error(probe["message"])
-
-    with activity_col:
-        with st.container(border=True):
-            st.subheader("Memory isolation")
-            st.write(
-                "Only explicitly user-confirmed interactions are retained as customer "
-                "evidence. Each uses a stable customer tag, verified-evidence tag, "
-                "and idempotent document ID."
-            )
-            st.write(
-                "Recall and reflect require both tags with `tags_match=\"all_strict\"`; "
-                "legacy, untagged, and other-customer memories are excluded."
-            )
-            st.write(
-                "AI-generated suggestions are saved locally and never retained as "
-                "customer evidence."
-            )
-
-    st.subheader("Retrieve customer memories")
-    with st.form("memory_recall_form"):
-        recall_query = st.text_input(
-            "What should Hindsight remember about this customer?",
-            value=f"requirements, objections, preferences, and recent updates for {customer['contact_name']}",
-        )
-        recall_submitted = st.form_submit_button(
-            "Recall memories", icon=":material/search:"
-        )
-    if recall_submitted:
-        st.session_state.pop("memory_recall_customer_id", None)
-        st.session_state.pop("memory_recall_results", None)
-        try:
-            client, active_bank_id = memory_client_and_bank()
-            results = recall_customer_memories(
-                client, active_bank_id, customer, recall_query
-            )
-            st.session_state["memory_recall_customer_id"] = customer["customer_id"]
-            st.session_state["memory_recall_results"] = results
-        except (MemoryConfigurationError, MemoryServiceError) as exc:
-            st.error(str(exc))
-    if st.session_state.get("memory_recall_customer_id") == customer["customer_id"]:
-        results = st.session_state.get("memory_recall_results", [])
-        if not results:
-            st.info(
-                "Not recorded in verified customer evidence, or no matching "
-                "verified memory was found."
-            )
-        for result in results:
-            with st.container(border=True):
-                provenance = (getattr(result, "metadata", None) or {}).get(
-                    "provenance", "verified"
-                )
-                provenance_label = {
-                    "user_confirmed": "User-confirmed historical interaction",
-                    "verified_crm": "Verified CRM record",
-                }.get(provenance, provenance.replace("_", " ").title())
-                st.badge(
-                    f"{provenance_label} · "
-                    f"{getattr(result, 'type', 'historical interaction')}",
-                    icon=":material/bookmark:",
-                )
-                st.text(getattr(result, "text", str(result)))
-                if getattr(result, "context", None):
-                    st.caption(f"Context: {result.context}")
-
-    st.subheader("Reflect with Hindsight")
-    with st.form("memory_reflect_form"):
-        reflect_query = st.text_input(
-            "Question for Hindsight reflect",
-            placeholder="What changed in the customer's priorities?",
-        )
-        reflect_submitted = st.form_submit_button(
-            "Reflect on memories", icon=":material/auto_awesome:"
-        )
-    if reflect_submitted:
-        st.session_state.pop("memory_reflect_customer_id", None)
-        st.session_state.pop("memory_reflection", None)
-        try:
-            client, active_bank_id = memory_client_and_bank()
-            reflection = reflect_on_customer(
-                client, active_bank_id, customer, reflect_query
-            )
-            sources = filter_verified_customer_memories(
-                list(getattr(getattr(reflection, "based_on", None), "memories", []) or []),
-                customer,
-            )
-            if not sources:
-                raise AgentResponseError(
-                    "Hindsight returned no cited verified source memories. "
-                    "No reflection was shown; the requested fact is not recorded."
-                )
-            safe_reflection = sanitize_ai_recommendations(
-                reflection.text,
-                verified_customer_evidence_text(customer, sources),
-                str(customer.get("contact_name", "")),
-            )
-            st.session_state["memory_reflect_customer_id"] = customer["customer_id"]
-            st.session_state["memory_reflection"] = reflection
-            st.session_state["memory_reflection_text"] = safe_reflection
-            st.session_state["memory_reflection_sources"] = sources
-            st.session_state.pop("memory_reflection_error", None)
-        except (MemoryConfigurationError, MemoryServiceError, AgentResponseError) as exc:
-            st.session_state["memory_reflect_customer_id"] = customer["customer_id"]
-            st.session_state["memory_reflection_error"] = str(exc)
-            st.session_state.pop("memory_reflection", None)
-    if (
-        st.session_state.get("memory_reflect_customer_id") == customer["customer_id"]
-        and st.session_state.get("memory_reflection_error")
-    ):
-        st.error(st.session_state["memory_reflection_error"])
-    if st.session_state.get("memory_reflect_customer_id") == customer["customer_id"]:
-        reflection = st.session_state.get("memory_reflection")
-        if reflection:
-            with st.container(border=True):
-                st.markdown("**Hindsight synthesis**")
-                st.markdown(
-                    st.session_state.get("memory_reflection_text", reflection.text)
-                )
-                st.caption(
-                    "AI-generated synthesis from verified evidence; it is not a "
-                    "verbatim customer statement. Proposed dates are not confirmations."
-                )
-                sources = st.session_state.get("memory_reflection_sources", [])
-                if sources:
-                    st.markdown("**Verified historical evidence used**")
-                    for source in sources:
-                        st.text(getattr(source, "text", str(source)))
-                else:
-                    st.caption(
-                        "No cited verified Hindsight evidence was returned; "
-                        "customer-specific facts are not recorded."
-                    )
-
-    st.subheader("Recent memory activity")
-    activity = interaction_activity(customer["customer_id"], limit=20)
-    if activity.empty:
-        st.caption("No customer interactions have been recorded yet.")
-    else:
-        st.dataframe(
-            activity[
-                ["Activity", "Recorded", "Evidence source", "Memory status", "Details"]
-            ],
-            hide_index=True,
-            alt=f"Recent DealMind memory activity for {customer['contact_name']}",
-        )
-
-    pending = list_interactions(
-        customer_id=customer["customer_id"],
-        status="pending",
-        source_type="user_confirmed",
-        limit=100,
-    ) + list_interactions(
-        customer_id=customer["customer_id"],
-        status="failed",
-        source_type="user_confirmed",
-        limit=100,
-    )
-    if pending:
-        st.subheader("Retry unsynced interactions")
-        st.caption(
-            "Retries use the same Hindsight document IDs, so a successful retry "
-            "does not create duplicate memories."
-        )
-        if st.button(
-            f"Retry {len(pending)} unsynced interaction(s)",
-            key="retry_unsynced_memories",
-            type="primary",
-            icon=":material/replay:",
-        ):
-            synced_count = 0
-            for interaction in pending:
-                synced, message = try_sync_interaction(interaction, customer)
-                if synced:
-                    synced_count += 1
-                else:
-                    st.error(message)
-            if synced_count:
-                st.success(f"Synced {synced_count} interaction(s) to Hindsight.")
-            st.rerun()
+                st.caption("SIMULATED RESPONSE · NOT GROQ")
 
 
 def render_risk_analysis(customer: dict[str, Any]) -> None:
     st.title("Deal risk analysis", icon=PAGES["Deal risk analysis"])
-    st.caption(
-        "Risk signals are rules based on the saved customer record; they are not "
-        "predictions or model-generated facts."
-    )
-    risks = analyze_deal_risks(customer)
+    _fictional_notice()
+    st.caption("Illustrative rules based only on the fictional sample profile.")
+    risks = _customer_risk_signals(customer)
     if not risks:
-        st.success("No open risk signals were found in this CRM record.")
+        st.success("No sample risk signals were found.")
         return
     for risk in risks:
         with st.container(border=True):
-            st.badge(
-                f"{risk['severity']} risk",
-                color="red" if risk["severity"] == "High" else "orange",
-                icon=":material/priority_high:",
-            )
-            st.subheader(risk["title"])
-            st.write(f"**Evidence from CRM:** {risk['evidence']}")
-            st.write(f"**Recommended action:** {risk['action']}")
+            st.badge("Sample signal", color="orange", icon=":material/priority_high:")
+            st.subheader(risk)
+            st.write("**Source:** Fictional sample CRM fields.")
+            st.write("**Suggested next step:** Review the sample record with a human.")
 
 
 def render_follow_ups(customer: dict[str, Any]) -> None:
     st.title("Smart follow-ups", icon=PAGES["Smart follow-ups"])
-    st.caption(
-        "Review and personalize these drafts before sending. DealMind does not send "
-        "messages or schedule meetings."
-    )
-    email, whatsapp = build_follow_up_drafts(customer)
-    email_col, whatsapp_col = st.columns(2)
-    with email_col:
-        with st.container(border=True):
-            st.subheader("Email draft")
-            st.code(email, language=None, wrap_lines=True)
-    with whatsapp_col:
-        with st.container(border=True):
-            st.subheader("WhatsApp draft")
-            st.code(whatsapp, language=None, wrap_lines=True)
-    st.subheader("Suggested next action")
-    st.write(
-        f"Follow up with {customer['contact_name']} about "
-        f"{(customer.get('priorities') or customer.get('requirements') or ['their priorities'])[0]}."
-    )
-    st.caption(
-        "Suggested follow-up reminder date (not a confirmed meeting): "
-        f"{customer.get('suggested_follow_up_date', 'Not set')}"
-    )
+    _fictional_notice()
+    st.info("These are local draft templates. No message is sent or saved.")
+    focus = customer.get("priorities") or customer.get("requirements") or []
+    focus_text = focus[0] if focus else "your current priorities"
+    name = customer["contact_name"].split()[0]
+    with st.container(border=True):
+        st.subheader("Fictional email draft")
+        st.code(
+            f"Hi {name},\\n\\nI am following up on {focus_text.lower()}. "
+            "Would a short conversation to confirm next steps be useful?\\n\\n"
+            "Best,\\nYour sales team",
+            language=None,
+            wrap_lines=True,
+        )
+    with st.container(border=True):
+        st.subheader("Fictional short-message draft")
+        st.code(
+            f"Hi {name} — checking in on {focus_text.lower()}. "
+            "Would a short follow-up be useful?",
+            language=None,
+            wrap_lines=True,
+        )
 
 
 def render_meeting_prep(customer: dict[str, Any]) -> None:
     st.title("Meeting preparation", icon=PAGES["Meeting preparation"])
-    st.caption(
-        "The brief labels CRM history and Hindsight memories separately from suggested questions."
-    )
-    if st.button(
-        "Load Hindsight context for this brief",
-        key="meeting_memory_load",
-        icon=":material/database_search:",
-    ):
-        st.session_state.pop("meeting_memories_customer_id", None)
-        st.session_state.pop("meeting_memories", None)
-        try:
-            client, bank_id = memory_client_and_bank()
-            memories = recall_customer_memories(
-                client,
-                bank_id,
-                customer,
-                "meeting preparation, previous objections, customer requirements, "
-                "commitments, and changes in priorities",
-            )
-            st.session_state["meeting_memories_customer_id"] = customer["customer_id"]
-            st.session_state["meeting_memories"] = memories
-        except (MemoryConfigurationError, MemoryServiceError) as exc:
-            st.error(str(exc))
-
-    memories = []
-    if st.session_state.get("meeting_memories_customer_id") == customer["customer_id"]:
-        memories = st.session_state.get("meeting_memories", [])
+    _fictional_notice()
+    st.caption("A static sample brief; no Hindsight context is loaded.")
     with st.container(border=True):
-        st.markdown(build_meeting_brief(customer, memories))
+        st.markdown(f"**Customer:** {customer['contact_name']} · {customer['company']}")
+        st.markdown(f"**Deal stage:** {customer['stage']} · {customer['deal_value']}")
+        st.markdown("**Sample requirements**")
+        for requirement in customer.get("requirements", []):
+            st.markdown(f"- {requirement}")
+        st.markdown("**Suggested agenda**")
+        st.markdown("1. Confirm the top requirement.")
+        st.markdown("2. Discuss the open objection.")
+        st.markdown("3. Agree on a next step.")
+        memory = _memory_for(customer)
+        if memory:
+            st.info(
+                f"Session-only simulated memory (not Hindsight): {memory['text']}"
+            )
 
 
 def render_settings() -> None:
     st.title("Settings", icon=PAGES["Settings"])
-    st.caption("Connection status never displays or logs credential values.")
-    current_settings = get_settings()
-    groq_col, hindsight_col = st.columns(2)
-    with groq_col:
-        with st.container(border=True):
-            st.subheader("Groq")
-            st.write(
-                f"**API key:** {'Configured' if current_settings.groq_configured else 'Missing'}"
-            )
-            st.write(f"**Model:** `{current_settings.groq_model}`")
-            if st.button(
-                "Test Groq connection",
-                key="settings_groq_test",
-                icon=":material/network_check:",
-            ):
-                try:
-                    answer = get_agent_response(
-                        "Reply with a short connection-check confirmation.",
-                        {"company": "Connection check", "customer_id": "connection-check"},
-                    )
-                    st.session_state["groq_test_result"] = answer
-                    st.session_state.pop("groq_test_error", None)
-                except AgentError as exc:
-                    st.session_state["groq_test_error"] = str(exc)
-                    st.session_state.pop("groq_test_result", None)
-            if "groq_test_result" in st.session_state:
-                st.success("Groq returned a response.")
-            if "groq_test_error" in st.session_state:
-                st.error(st.session_state["groq_test_error"])
-
-    with hindsight_col:
-        with st.container(border=True):
-            st.subheader("Hindsight")
-            try:
-                _, _, bank_id = validate_hindsight_settings(current_settings)
-                memory_configured = True
-            except ValueError:
-                bank_id = current_settings.hindsight_bank_id
-                memory_configured = False
-            st.write(
-                f"**Credentials and base URL:** "
-                f"{'Configured' if memory_configured else 'Missing or invalid'}"
-            )
-            st.write(f"**Memory bank:** `{bank_id}`")
-            st.write("**SDK:** `hindsight-client 1.3.2`")
-            if st.button(
-                "Test Hindsight connection",
-                key="settings_hindsight_test",
-                icon=":material/network_check:",
-            ):
-                try:
-                    client, active_bank_id = memory_client_and_bank()
-                    recall_customer_memories(
-                        client,
-                        active_bank_id,
-                        next(iter(SAMPLE_CUSTOMERS.values())),
-                        "connection check",
-                    )
-                    st.session_state["settings_hindsight_test"] = (
-                        "Connected. Customer-scoped recall succeeded."
-                    )
-                    st.session_state.pop("settings_hindsight_error", None)
-                except (MemoryConfigurationError, MemoryServiceError) as exc:
-                    st.session_state["settings_hindsight_error"] = str(exc)
-                    st.session_state.pop("settings_hindsight_test", None)
-            if "settings_hindsight_test" in st.session_state:
-                st.success(st.session_state["settings_hindsight_test"])
-            if "settings_hindsight_error" in st.session_state:
-                st.error(st.session_state["settings_hindsight_error"])
-
-    st.subheader("Local data and privacy")
-    st.write(
-        "Interaction history and sync status are stored in "
-        "`data/dealmind.sqlite3`. Hindsight retains only interactions explicitly "
-        "recorded or completed in the assistant. Use fictional data for demos and "
-        "only store customer information you are authorized to process."
+    _fictional_notice()
+    st.success("Public Demo Mode is active.")
+    st.write("Groq requests: **disabled**")
+    st.write("Hindsight retain, recall, reflect, and delete: **disabled**")
+    st.write("SQLite access: **disabled**")
+    st.caption(
+        "This entry point does not read API secrets or provide a switch to private mode."
     )
 
 
 with st.sidebar:
     st.title("DealMind AI", icon=":material/insights:")
-    st.caption("Sales intelligence with persistent memory")
+    st.badge("PUBLIC DEMO MODE", color="green", icon=":material/public:")
+    st.caption("Fictional sales intelligence · session-only demo")
     page_name = st.selectbox("Workspace", list(PAGES), key="workspace_page")
     customer_name = st.selectbox(
         "Selected customer", list(SAMPLE_CUSTOMERS), key="selected_customer"
     )
-    st.caption(
-        f"Groq · {'configured' if settings.groq_configured else 'not configured'}"
-    )
-    st.caption(
-        f"Hindsight · {'configured' if settings.hindsight_configured else 'not configured'}"
-    )
-    st.caption("Demo records are fictional")
+    st.caption("Sample records are fictional and read-only.")
+    st.caption("Demo memory is isolated to your current session.")
 
 selected_customer = SAMPLE_CUSTOMERS[customer_name]
 
@@ -923,7 +442,7 @@ elif page_name == "Customer intelligence":
 elif page_name == "AI sales assistant":
     render_ai_assistant(selected_customer)
 elif page_name == "Persistent memory":
-    render_memory(selected_customer)
+    render_memory_demo(selected_customer)
 elif page_name == "Deal risk analysis":
     render_risk_analysis(selected_customer)
 elif page_name == "Smart follow-ups":
@@ -934,5 +453,5 @@ else:
     render_settings()
 
 st.caption(
-    "DealMind AI · Customer-specific Hindsight memory · AI recommendations are suggestions"
+    "DealMind AI · Public Demo Mode · No database or provider calls"
 )

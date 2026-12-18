@@ -70,6 +70,70 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(settings.groq_model, "openai/gpt-oss-120b")
         self.assertEqual(settings.hindsight_bank_id, "dealmind-customers")
 
+    def test_environment_settings_are_loaded_without_exposing_values(self) -> None:
+        settings = get_settings(
+            {
+                "GROQ_API_KEY": "test-groq-key",
+                "GROQ_MODEL": "openai/test-model",
+                "HINDSIGHT_API_KEY": "test-hindsight-key",
+                "HINDSIGHT_BASE_URL": "https://hindsight.example",
+                "HINDSIGHT_BANK_ID": "test-bank",
+            }
+        )
+        self.assertTrue(settings.groq_configured)
+        self.assertTrue(settings.hindsight_configured)
+        self.assertEqual(settings.groq_model, "openai/test-model")
+        self.assertEqual(settings.hindsight_bank_id, "test-bank")
+
+    def test_non_loopback_hindsight_http_urls_are_rejected(self) -> None:
+        settings = Settings(
+            groq_api_key=None,
+            groq_model="openai/gpt-oss-120b",
+            hindsight_api_key="test-key",
+            hindsight_base_url="http://provider.example",
+            hindsight_bank_id="test-bank",
+        )
+        self.assertFalse(settings.hindsight_configured)
+        with self.assertRaisesRegex(ValueError, "must use HTTPS"):
+            validate_hindsight_settings(settings)
+
+    def test_https_and_loopback_hindsight_urls_are_allowed(self) -> None:
+        for base_url in (
+            "https://provider.example",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ):
+            with self.subTest(base_url=base_url):
+                settings = Settings(
+                    groq_api_key=None,
+                    groq_model="openai/gpt-oss-120b",
+                    hindsight_api_key="test-key",
+                    hindsight_base_url=base_url,
+                    hindsight_bank_id="test-bank",
+                )
+                self.assertTrue(settings.hindsight_configured)
+                self.assertEqual(
+                    validate_hindsight_settings(settings)[0], base_url
+                )
+
+    def test_hindsight_url_rejects_embedded_credentials_and_invalid_ports(self) -> None:
+        for base_url in (
+            "https://user:password@provider.example",
+            "https://provider.example:invalid",
+            "https://[malformed",
+        ):
+            with self.subTest(base_url=base_url):
+                settings = Settings(
+                    groq_api_key=None,
+                    groq_model="openai/gpt-oss-120b",
+                    hindsight_api_key="test-key",
+                    hindsight_base_url=base_url,
+                    hindsight_bank_id="test-bank",
+                )
+                self.assertFalse(settings.hindsight_configured)
+                with self.assertRaises(ValueError):
+                    validate_hindsight_settings(settings)
+
 
 class HindsightMemoryTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -762,19 +826,179 @@ class GroqAgentTests(unittest.TestCase):
 
 
 class ApplicationStartupTests(unittest.TestCase):
-    def test_streamlit_application_starts_without_provider_calls(self) -> None:
+    def test_private_application_starts_without_provider_calls(self) -> None:
         from streamlit.testing.v1 import AppTest
 
-        app_path = Path(__file__).resolve().parents[1] / "app.py"
+        app_path = Path(__file__).resolve().parents[1] / "private_app.py"
         with tempfile.TemporaryDirectory() as directory:
             temporary_db = Path(directory) / "startup.sqlite3"
             with patch.dict(
-                os.environ, {"DEALMIND_DB_PATH": str(temporary_db)}
+                os.environ,
+                {
+                    "DEALMIND_DB_PATH": str(temporary_db),
+                    "DEALMIND_ALLOW_PRIVATE_LOCAL_MODE": "1",
+                },
             ):
                 app = AppTest.from_file(str(app_path), default_timeout=20).run()
                 self.assertFalse(temporary_db.exists())
         self.assertFalse(app.exception)
         self.assertTrue(any("Sales overview" in title.value for title in app.title))
+        metric_labels = {metric.label for metric in app.metric}
+        self.assertEqual(
+            metric_labels,
+            {"Total customers", "Active deals", "Deals at risk", "Follow-ups due"},
+        )
+        self.assertTrue(
+            any(
+                "Try the fictional memory demo" in title.value
+                for title in app.subheader
+            )
+        )
+
+    def test_blank_memory_queries_do_not_call_hindsight(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        app_path = Path(__file__).resolve().parents[1] / "private_app.py"
+        with tempfile.TemporaryDirectory() as directory:
+            temporary_db = Path(directory) / "memory.sqlite3"
+            with patch.dict(
+                os.environ,
+                {
+                    "DEALMIND_DB_PATH": str(temporary_db),
+                    "DEALMIND_ALLOW_PRIVATE_LOCAL_MODE": "1",
+                },
+            ), patch("src.memory.create_hindsight_client") as create_client, patch(
+                "src.memory.recall_customer_memories"
+            ) as recall, patch("src.memory.reflect_on_customer") as reflect:
+                app = AppTest.from_file(str(app_path), default_timeout=20).run()
+                app.selectbox(key="workspace_page").select("Persistent memory").run()
+
+                app.text_input(key="memory_recall_query").set_value("")
+                app.button(key="memory_recall_submit").click().run()
+                self.assertTrue(
+                    any(
+                        "Enter a search question" in warning.value
+                        for warning in app.warning
+                    )
+                )
+
+                app.text_input(key="memory_reflect_query").set_value("")
+                app.button(key="memory_reflect_submit").click().run()
+                self.assertTrue(
+                    any(
+                        "Enter a question before asking Hindsight" in warning.value
+                        for warning in app.warning
+                    )
+                )
+
+                create_client.assert_not_called()
+                recall.assert_not_called()
+                reflect.assert_not_called()
+
+    def test_unconfirmed_interaction_is_not_saved_or_sent_to_hindsight(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        app_path = Path(__file__).resolve().parents[1] / "private_app.py"
+        with tempfile.TemporaryDirectory() as directory:
+            temporary_db = Path(directory) / "consent.sqlite3"
+            with patch.dict(
+                os.environ,
+                {
+                    "DEALMIND_DB_PATH": str(temporary_db),
+                    "DEALMIND_ALLOW_PRIVATE_LOCAL_MODE": "1",
+                },
+            ), patch("src.storage.record_interaction") as record_interaction, patch(
+                "src.memory.create_hindsight_client"
+            ) as create_client:
+                app = AppTest.from_file(str(app_path), default_timeout=20).run()
+                app.selectbox(key="workspace_page").select("Customer intelligence").run()
+                app.text_area(key="interaction_content").set_value(
+                    "Synthetic customer note for an offline consent test."
+                )
+                app.button(key="save_interaction_submit").click().run()
+
+                self.assertTrue(
+                    any(
+                        "Confirm that these notes are customer evidence"
+                        in warning.value
+                        for warning in app.warning
+                    )
+                )
+                record_interaction.assert_not_called()
+                create_client.assert_not_called()
+
+    def test_local_storage_error_is_not_shown_with_internal_details(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        app_path = Path(__file__).resolve().parents[1] / "private_app.py"
+        with tempfile.TemporaryDirectory() as directory:
+            temporary_db = Path(directory) / "storage-error.sqlite3"
+            with patch.dict(
+                os.environ,
+                {
+                    "DEALMIND_DB_PATH": str(temporary_db),
+                    "DEALMIND_ALLOW_PRIVATE_LOCAL_MODE": "1",
+                },
+            ), patch(
+                "src.storage.record_interaction",
+                side_effect=sqlite3.OperationalError("private database path"),
+            ):
+                app = AppTest.from_file(str(app_path), default_timeout=20).run()
+                app.selectbox(key="workspace_page").select("Customer intelligence").run()
+                app.text_area(key="interaction_content").set_value(
+                    "Synthetic customer note for a storage error test."
+                )
+                app.checkbox(key="interaction_evidence_confirmed").set_value(True)
+                app.button(key="save_interaction_submit").click().run()
+
+                errors = [error.value for error in app.error]
+                self.assertTrue(
+                    any(
+                        "could not confirm the interaction's local storage" in error
+                        for error in errors
+                    )
+                )
+                self.assertFalse(any("private database path" in error for error in errors))
+
+    def test_reflection_without_text_is_not_presented_as_success(self) -> None:
+        from streamlit.testing.v1 import AppTest
+
+        customer = SAMPLE_CUSTOMERS["Alex Morgan — TechNova"]
+        reflection = SimpleNamespace(
+            based_on=SimpleNamespace(
+                memories=[
+                    verified_memory(
+                        customer, "Alex prioritized staff-time savings."
+                    )
+                ]
+            )
+        )
+        app_path = Path(__file__).resolve().parents[1] / "private_app.py"
+        with tempfile.TemporaryDirectory() as directory:
+            temporary_db = Path(directory) / "reflection.sqlite3"
+            with patch.dict(
+                os.environ,
+                {
+                    "DEALMIND_DB_PATH": str(temporary_db),
+                    "DEALMIND_ALLOW_PRIVATE_LOCAL_MODE": "1",
+                },
+            ), patch("src.memory.create_hindsight_client"), patch(
+                "src.memory.reflect_on_customer", return_value=reflection
+            ):
+                app = AppTest.from_file(str(app_path), default_timeout=20).run()
+                app.selectbox(key="workspace_page").select("Persistent memory").run()
+                app.text_input(key="memory_reflect_query").set_value(
+                    "What changed in the customer's priorities?"
+                )
+                app.button(key="memory_reflect_submit").click().run()
+
+                self.assertTrue(
+                    any(
+                        "Hindsight returned no usable reflection text" in error.value
+                        for error in app.error
+                    )
+                )
+                self.assertFalse(app.exception)
 
 
 if __name__ == "__main__":

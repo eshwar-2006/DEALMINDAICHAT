@@ -2,15 +2,28 @@
 venv/
 __pycache__/
 *.py[cod]
-.env
-.streamlit/secrets.toml
-.DS_Store
-data/*.sqlite3
-data/*.db
-.pytest_cache/
 
-# Generated Python files and local databases
-__pycache__/
-*.py[cod]
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+.DS_Store
+*.log
+logs/
+*.tmp
+*.temp
+*.swp
+*.bak
+*~
+
 *.db
+*.sqlite
 *.sqlite3
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

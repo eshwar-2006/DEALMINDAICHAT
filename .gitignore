@@ -8,3 +8,9 @@ __pycache__/
 data/*.sqlite3
 data/*.db
 .pytest_cache/
+
+# Generated Python files and local databases
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite3

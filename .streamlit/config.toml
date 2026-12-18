@@ -1,0 +1,7 @@
+[theme]
+base = "dark"
+primaryColor = "#2563EB"
+baseRadius = "0.5rem"
+showWidgetBorder = true
+font = "sans serif"
+chartCategoricalColors = ["#60A5FA", "#34D399", "#FBBF24", "#F87171", "#A78BFA"]
